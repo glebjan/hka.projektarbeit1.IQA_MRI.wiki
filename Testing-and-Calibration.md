@@ -10,17 +10,13 @@ The file `tests/conftest.py` provides synthetic fixtures that need no network ac
 
 ## Running the Tests
 
-The Hatch script `test` of the environment `calibration` runs pytest on the directory `tests`. The suite comprises 854 tests, which the following command counts without running them.
+The Hatch script `test` of the environment `calibration` runs pytest on the directory `tests`. The following command counts the tests without running them.
 
 <!-- example: norun -->
 ```bash
 hatch run calibration:test --collect-only -q
 ```
 
-```text
-...
-854 tests collected in 5.45s
-```
 
 The whole suite is run with the same script without arguments.
 

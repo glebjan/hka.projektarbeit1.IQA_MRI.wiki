@@ -106,7 +106,7 @@ print(list_images(notes), len(run(notes, registry=MetricRegistry(PSNR)).to_frame
 [] 0
 ```
 
-A directory is walked recursively, and only files with the extensions `.png`, `.jpg`, `.jpeg`, `.dcm`, `.nii`, `.nii.gz`, `.nrrd`, `.mha` and `.mhd` are kept. Files with any other extension are ignored without a message, so a directory of images with an unlisted extension yields an empty result. The same holds for a path that does not exist and for a single file passed to `run()`, because `list_images()` returns an empty list for both. The remedy is to convert the images into one of the supported formats, to check the path, or to evaluate a single file with the form shown in [Quick Start](Quick-Start#evaluating-a-single-pair).
+A directory is walked recursively, and only files with the extensions `.png`, `.jpg`, `.jpeg`, `.dcm`, `.nii`, `.nii.gz`, `.nrrd`, `.mha` and `.mhd` are kept. Files with any other extension are ignored without a message, so a directory of images with an unlisted extension yields an empty result. The same holds for a path that does not exist and for a single file passed to `run()`, because `list_images()` returns an empty list for both. Passed as `targets`, such a path leaves every input without a candidate, so the run evaluates every input without a target, prints no message and leaves the Full-Reference (FR) columns empty. A column `mode` that holds only `no_reference` points to this cause. The remedy is to convert the images into one of the supported formats, to check the path, or to evaluate a single file with the form shown in [Quick Start](Quick-Start#evaluating-a-single-pair).
 
 ### Unsupported format
 
@@ -159,13 +159,13 @@ except ValueError as exc:
 [vector.nrrd] this file holds 3 components per pixel. Colour/vector images are supported for PNG and JPEG only; extract the component you want to score.
 ```
 
-Color is supported for PNG and JPEG files only. A medical format with several components per pixel, such as a vector field or an RGB volume, has no single intensity to score, so the loader refuses it instead of guessing. The remedy is to extract the component to be scored and to store it as a single-component file.
+Color is supported for Portable Network Graphics (PNG) and Joint Photographic Experts Group (JPEG) files only. A medical format with several components per pixel, such as a vector field or an RGB volume, has no single intensity to score, so the loader refuses it instead of guessing. The remedy is to extract the component to be scored and to store it as a single-component file.
 
 ## Scoring Modes
 
 ### File refused in volume mode because it is not a 3D volume
 
-The following example requests volume mode for the pairs of Portable Network Graphics (PNG) images.
+The following example requests volume mode for the pairs of PNG images.
 
 ```python
 png = run(Path("data/png/generated"), Path("data/png/reference"), registry=MetricRegistry(PSNR), mode="volume")
@@ -178,7 +178,7 @@ print(len(png.to_frame()))
 0
 ```
 
-Volume mode requires a real spatial depth axis with more than one slice, which the loader reports as `is_volumetric`. PNG and Joint Photographic Experts Group (JPEG) images, single-slice files of any format and four-dimensional NIfTI files, whose frames are time steps, fail this requirement, and `VolumeEvaluator` refuses them without a row. The remedy is to score these files in slice mode, which is the only mode for two-dimensional data. [Scoring Modes](Scoring-Modes#volume-mode) shows the same message for a four-dimensional file.
+Volume mode requires a real spatial depth axis with more than one slice, which the loader reports as `is_volumetric`. PNG and JPEG images, single-slice files of any format and four-dimensional NIfTI files, whose frames are time steps, fail this requirement, and `VolumeEvaluator` refuses them without a row. The remedy is to score these files in slice mode, which is the only mode for two-dimensional data. [Scoring Modes](Scoring-Modes#volume-mode) shows the same message for a four-dimensional file.
 
 ### No registered metric can serve the chosen mode
 
@@ -297,7 +297,7 @@ print(len(out_of_range.to_frame()))
 0
 ```
 
-A float array with fractional values is a probability map and is cut at the threshold of `Mask()`, which requires values in [0, 1]. Values outside that interval usually mean that the network outputs were saved without the sigmoid or softmax activation. The failure happens while the file is loaded, so the whole file is reported as not evaluated and contributes no rows. The remedy is to apply the activation before saving, or to save a thresholded integer mask. The reference mask in the example was loaded first without complaint, because an integer array is a label map.
+A float array with fractional values is a probability map and is cut at the threshold of `Mask()`, which requires values in [0, 1]. Values outside that interval usually mean that the network outputs were saved without the sigmoid or softmax activation. The failure happens while the file is loaded, so the whole file is reported as not evaluated and contributes no rows. The remedy is to apply the activation before saving, or to save a thresholded integer mask.
 
 ### `label` was passed for a probability map
 

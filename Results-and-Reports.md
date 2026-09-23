@@ -96,7 +96,7 @@ print(list(EvaluationResult.from_records([], mixed).to_frame().columns)[-4:])
 
 ## The Model Identifier
 
-The column `source_model` stays empty unless a model name is passed, in which case the rows of two models evaluated in separate runs are told apart by the run, not by the row. The argument `source_model` of `build_evaluator()`, which `run()` forwards, fills the column and prefixes every `image_id` with the name, which makes the rows of several models distinguishable in one table. The following example scores the first subject of both models with the single-pair form from [Core Concepts](Core-Concepts#data-flow), concatenates the records and groups the table by model.
+When no model name is passed, the column `source_model` stays empty, and the rows of two models evaluated in separate runs are told apart only by the run. The argument `source_model` of `build_evaluator()`, which `run()` forwards, fills the column and prefixes every `image_id` with the name, which makes the rows of several models distinguishable in one table. The following example scores the first subject of both models with the single-pair form from [Core Concepts](Core-Concepts#data-flow), concatenates the records and groups the table by model.
 
 ```python
 records = []
