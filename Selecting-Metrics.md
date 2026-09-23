@@ -4,7 +4,7 @@ This page shows how a registry is filled for a specific evaluation. It covers th
 
 ## Import Locations
 
-Every metric is available as a metric specification (`MetricSpec`) constant whose name is the upper-case form of the metric name, such as `PSNR` for `psnr` or `RADIMAGENET_LPIPS` for `radimagenet_lpips`. The module `iqaevaluator.metrics` defines or re-exports all constants together with the bundles `BUILTIN_METRICS` and `SEGMENTATION_METRICS`, the DreamSim specification `DREAMSIM` and its builder `dreamsim_spec`, as well as the types `MetricRegistry`, `MetricSpec`, `ModeSupport` and `ModeUnsupported`. The reference script `src/main.py` re-exports the constants, both bundles, `DREAMSIM`, `dreamsim_spec`, `MetricRegistry` and `MetricSpec`, so a script that calls `evaluate()` needs only one import line. The builders of the configurable segmentation metrics are not re-exported. They reside in `iqaevaluator.segmentation_metrics.monai_metrics` (`dice_metric`, `hausdorff95_metric`, `normalized_surface_dice_metric`, `average_surface_distance_metric`, `panoptic_quality_metric`) and in `iqaevaluator.segmentation_metrics.boundary_iou` (`boundary_iou_metric`).
+Every metric is available as a metric specification (`MetricSpec`) constant whose name is the upper-case form of the metric name, such as `PSNR` for `psnr` or `RADIMAGENET_LPIPS` for `radimagenet_lpips`. The module `iqaevaluator.metrics` defines or re-exports all constants together with the bundles `BUILTIN_METRICS` and `SEGMENTATION_METRICS`, the DreamSim specification `DREAMSIM` and its builder `dreamsim_spec`, as well as the types `MetricRegistry`, `MetricSpec`, `ModeSupport` and `ModeUnsupported`. The builders of the configurable segmentation metrics are not re-exported. They reside in `iqaevaluator.segmentation_metrics.monai_metrics` (`dice_metric`, `hausdorff95_metric`, `normalized_surface_dice_metric`, `average_surface_distance_metric`, `panoptic_quality_metric`) and in `iqaevaluator.segmentation_metrics.boundary_iou` (`boundary_iou_metric`).
 
 ## Building a Registry
 
@@ -12,7 +12,7 @@ A registry contains exactly the specifications passed to it. The bundle `BUILTIN
 
 ```python
 from pathlib import Path
-from main import evaluate, MetricRegistry, BUILTIN_METRICS, DREAMSIM, PSNR, SSIM, LPIPS, NIQE
+from iqaevaluator.metrics import BUILTIN_METRICS, DREAMSIM, LPIPS, NIQE, PSNR, SSIM, MetricRegistry
 
 small = MetricRegistry(PSNR, SSIM)
 full = MetricRegistry(*BUILTIN_METRICS)
@@ -67,7 +67,7 @@ A single backbone costs about a third of the ensemble and agrees slightly less w
 The metric name is derived from every argument that changes the score. The type is appended unless it is `ensemble`, followed by `patch` for the patch model, `scratch` for `pretrained=False` and `rawembeds` for `normalize_embeds=False`, which yields names such as `dreamsim_dino_vitb16`, `dreamsim_dino_vitb16_patch`, `dreamsim_scratch` and `dreamsim_rawembeds`. The arguments `device` and `cache_dir` do not change the name, so two specifications that differ only in these arguments need an explicit `name` to appear side by side in one registry. Only the default name `dreamsim` has a dedicated field in the record (`ImageEvaluatorRecord`) and counts as built in. Every other configuration is stored like a user-registered metric and appears as an additional column after the fixed columns. Building a specification loads no weights, so the following example runs without any download.
 
 ```python
-from main import dreamsim_spec
+from iqaevaluator.metrics import dreamsim_spec
 
 configurations = (
     DREAMSIM,
@@ -93,18 +93,24 @@ use_patch_model is only available for dino_vitb16 and dinov2_vitb14, not for 'cl
 The following example scores one pair of images in the Portable Network Graphics (PNG) format with Peak Signal-to-Noise Ratio (PSNR) and the single-backbone configuration `dino_vitb16`. The first call loads the weights from `models/dreamsim` or downloads them if they are missing.
 
 ```python
+from iqaevaluator.evaluation_result import EvaluationResult
+from iqaevaluator.evaluator_factory import build_evaluator
+from iqaevaluator.image_loader import load_pair
+
 registry = MetricRegistry(PSNR, dreamsim_spec(dreamsim_type="dino_vitb16"))
-result = evaluate(Path("data/png/generated/case01.png"), Path("data/png/reference/case01.png"), registry=registry)
+image, target = load_pair(Path("data/png/generated/case01.png"), Path("data/png/reference/case01.png"))
+records = build_evaluator(image, target, registry, mode="slice").run_evaluation()
+result = EvaluationResult.from_records(records, registry)
 print(result.to_frame()[["image_id", "psnr", "dreamsim", "dreamsim_dino_vitb16"]].round(3).to_string())
 ```
 
 ```text
-...
+Using cached models/dreamsim
       image_id    psnr dreamsim  dreamsim_dino_vitb16
 0  case01_s000  27.543     None                 0.158
 ```
 
-The field `dreamsim` stays empty because the default configuration was not registered, and the score of the variant appears in its own column. Like the other metrics with `rgb` channels, DreamSim receives each slice replicated to three channels, and it resizes the slice to 224 by 224 pixels before it computes the embeddings.
+The field `dreamsim` stays empty because the default configuration was not registered, and the score of the variant appears in its own column. Like the other metrics with `rgb` channels, DreamSim receives three channels, the color channels of a color image or the single channel of a grayscale image repeated three times, and it resizes the slice to 224 by 224 pixels before it computes the embeddings.
 
 ## Configurable Segmentation Metrics
 
@@ -120,12 +126,16 @@ The constants in `SEGMENTATION_METRICS` use the default parameters of their metr
 The unit of the tolerance of `normalized_surface_dice_metric` is one voxel in slice mode and one millimetre in volume mode, as described in [Scoring Modes](Scoring-Modes). A builder keeps the metric name of its constant, so `hausdorff95_metric(percentile=None)` still produces the column `hausdorff95`. Registering it next to `HAUSDORFF95` in the same registry replaces the first specification, which means that only one variant of a metric is evaluated per registry. The following example compares both variants on the same pair of masks in two separate runs, loaded with the normalization strategy `Mask()` described in [Segmentation Evaluation](Segmentation-Evaluation).
 
 ```python
-from main import Mask, HAUSDORFF95
+from iqaevaluator.metrics import HAUSDORFF95
+from iqaevaluator.normalization import Mask
 from iqaevaluator.segmentation_metrics.monai_metrics import hausdorff95_metric
 
 for spec in (HAUSDORFF95, hausdorff95_metric(percentile=None)):
-    masks = evaluate(Path("data/masks/predicted/subject01_seg.nii.gz"), Path("data/masks/reference/subject01_seg.nii.gz"),
-                     registry=MetricRegistry(spec), mode="volume", normalization=Mask())
+    mask_registry = MetricRegistry(spec)
+    predicted, reference = load_pair(Path("data/masks/predicted/subject01_seg.nii.gz"),
+                                     Path("data/masks/reference/subject01_seg.nii.gz"), Mask())
+    records = build_evaluator(predicted, reference, mask_registry, mode="volume").run_evaluation()
+    masks = EvaluationResult.from_records(records, mask_registry)
     print(masks.to_frame()[["image_id", "scoring", "hausdorff95"]].round(3).to_string())
 
 replaced = MetricRegistry(HAUSDORFF95)
@@ -134,12 +144,8 @@ print([spec.name for spec in replaced.specs], replaced.specs[0] is HAUSDORFF95)
 ```
 
 ```text
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
         image_id scoring  hausdorff95
 0  subject01_seg  volume        2.546
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
         image_id scoring  hausdorff95
 0  subject01_seg  volume          2.7
 ['hausdorff95'] False
@@ -162,43 +168,41 @@ hausdorff95_metric() no longer takes 'threshold': binarization is decided by the
 
 ## Filtering by Scoring Mode
 
-Not every metric supports both scoring modes. Only `psnr`, `ssim` and the 11 segmentation metrics support volume mode, and every metric supports slice mode. The method `select(mode)` of the registry returns the applicable specifications and a list of `SkippedMetric` entries with the name and the reason of each excluded metric. It prints nothing and raises nothing. The function `evaluate()` calls it once per run, prints the excluded metrics grouped by reason and evaluates only the applicable ones. The following example evaluates one volume in volume mode with PSNR, Learned Perceptual Image Patch Similarity (LPIPS) and the Natural Image Quality Evaluator (NIQE). No target is given, so PSNR is applicable but stays empty.
+Not every metric supports both scoring modes. Only `psnr`, `ssim` and the 11 segmentation metrics support volume mode, and every metric supports slice mode. The method `select(mode)` of the registry returns the applicable specifications and a list of `SkippedMetric` entries with the name and the reason of each excluded metric. It prints nothing and raises nothing, so the caller decides how excluded metrics are reported. The function `run()` of [Quick Start](Quick-Start#evaluating-a-directory) calls it once per run, prints one line per excluded metric and evaluates only the applicable ones. The following example performs the same steps for one volume in volume mode with PSNR, Learned Perceptual Image Patch Similarity (LPIPS) and the Natural Image Quality Evaluator (NIQE). No target is given, so PSNR is applicable but stays empty.
 
 ```python
+from iqaevaluator.image_loader import ImageLoader
+
 registry = MetricRegistry(PSNR, LPIPS, NIQE)
 applicable, skipped = registry.select("volume")
 print([spec.name for spec in applicable], [item.name for item in skipped])
+for item in skipped:
+    print(f"skipped {item.name}: this metric {item.reason}")
 
-volume_result = evaluate(Path("data/reference/subject01_t1.nii.gz"), registry=registry, mode="volume")
+volume_registry = MetricRegistry(*applicable)
+volume = ImageLoader(Path("data/reference/subject01_t1.nii.gz"))
+records = build_evaluator(volume, None, volume_registry, mode="volume").run_evaluation()
+volume_result = EvaluationResult.from_records(records, volume_registry)
 print(volume_result.to_frame()[["image_id", "mode", "scoring", "psnr", "lpips", "niqe"]].to_string())
 ```
 
 ```text
 ['psnr'] ['lpips', 'niqe']
-
-Some metrics cannot be scored in volume mode and will be skipped.
-
-  lpips, niqe
-  This metric compares images with a neural network trained on flat 2D pictures, so it has no way to see a stack of slices as one 3D body.
-
-To score them, run again with mode="slice".
-
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
+skipped lpips: this metric compares images with a neural network trained on flat 2D pictures, so it has no way to see a stack of slices as one 3D body
+skipped niqe: this metric compares images with a neural network trained on flat 2D pictures, so it has no way to see a stack of slices as one 3D body
        image_id          mode scoring  psnr lpips  niqe
 0  subject01_t1  no_reference  volume  None  None  None
 ```
 
-All 16 image quality metrics of `BUILTIN_METRICS` without volume support and DreamSim share this one reason text. It also applies to the signal-based and statistical metrics such as NIQE, although they use no neural network, and in their case it stands for an implementation that accepts only two-dimensional images. When no registered metric can serve the chosen mode, `evaluate()` raises a `ValueError` before any file is read.
+All 16 image quality metrics of `BUILTIN_METRICS` without volume support and DreamSim share this one reason text. It also applies to the signal-based and statistical metrics such as NIQE, although they use no neural network, and in their case it stands for an implementation that accepts only two-dimensional images. When no registered metric can serve the chosen mode, the list of applicable specifications is empty. The evaluators accept an empty registry and return rows without metric values, so a study that must not run without metrics checks this list before it loads the first file.
 
 ```python
-try:
-    evaluate(Path("data/reference/subject01_t1.nii.gz"), registry=MetricRegistry(LPIPS), mode="volume")
-except ValueError as error:
-    print(error)
+applicable, skipped = MetricRegistry(LPIPS).select("volume")
+print(applicable, [item.name for item in skipped])
 ```
 
 ```text
-none of the selected metrics can be scored in volume mode, so this run would compute nothing. Run again with mode="slice", or pick metrics that work on whole volumes (dice, hausdorff95, nsd, assd, panoptic_quality, boundary_iou, vs, psnr, ssim).
+[] ['lpips']
 ```
 
 [Scoring Modes](Scoring-Modes) explains the difference between the two modes and why scores of the two modes are not compared with each other.

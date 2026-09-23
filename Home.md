@@ -21,7 +21,7 @@ The framework deliberately omits several tasks. It offers no graphical user inte
 
 ## Properties
 
-Every run uses a registry that starts empty and contains only the metrics registered explicitly for that run, so the computational cost and any weight download remain visible in the call. Every result row records the normalization strategy and the intensity range used for scaling, which keeps scores traceable. A failing metric or an unreadable file does not abort the run, and the affected values stay empty. The evaluation core knows metric libraries only through a narrow protocol, and each backend is connected through an exchangeable adapter, so libraries can be replaced without changes to the core. The evaluation itself writes no files, which allows results to be inspected in memory and checked against known values.
+Every run uses a registry that starts empty and contains only the metrics registered explicitly for that run, so the computational cost and any weight download remain visible in the call. Every result row records the normalization strategy and the intensity range used for scaling, which keeps scores traceable. Color images in the Portable Network Graphics (PNG) and Joint Photographic Experts Group (JPEG) formats keep their three channels, each metric receives the number of channels its specification requires, and every row records how many channels the input held ([Loading Images](Loading-Images#color-images)). A failing metric does not abort the evaluation, and its values stay empty. A file that cannot be evaluated raises an error that names the cause, so a run over many files reports it and continues with the next file. The evaluation core knows metric libraries only through a narrow protocol, and each backend is connected through an exchangeable adapter, so libraries can be replaced without changes to the core. The evaluation itself writes no files, which allows results to be inspected in memory and checked against known values.
 
 ## Page Guide
 
@@ -30,7 +30,7 @@ The following table lists the pages of this wiki with their purpose.
 | Page | Purpose |
 |---|---|
 | [Installation](Installation) | Requirements, the two environments, model weights, device selection and working directory |
-| [Quick Start](Quick-Start) | A first run from the command line and from Python |
+| [Quick Start](Quick-Start) | A first run for a single pair and for a directory |
 | [Core Concepts](Core-Concepts) | Input and target, FR and NR, registry, metric specification, record and data flow |
 | [Loading Images](Loading-Images) | Supported file formats, pairing by file name, spacing and the image loader |
 | [Normalization](Normalization) | Normalization strategies, coupling to the target range and the logged columns |

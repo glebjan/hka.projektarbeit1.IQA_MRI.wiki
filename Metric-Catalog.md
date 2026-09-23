@@ -39,7 +39,7 @@ The following table lists every metric in the order of the report with its const
 | `v_gt` | `V_GT` | Segmentation | Yes | gray | not ranked | Yes | Yes | Own function |
 | `tp` | `TP` | Segmentation | Yes | gray | not ranked | Yes | Yes | Own function |
 
-The channel layout `gray` passes the normalized single-channel tensor, and `rgb` passes the same slice replicated to three channels, because most learned backends expect color images. The segmentation metrics mark their target requirement like FR metrics, with a predicted mask as input and a reference mask as target. The same properties can be read from the metric specifications (`MetricSpec`) directly. The following example generates the table from the attributes `reference`, `channels`, `direction`, `slice_mode` and `volume_mode`, where a scoring mode counts as supported when its attribute is a `ModeSupport`.
+The channel layout is explained in [Channels](#channels) below. The segmentation metrics mark their target requirement like FR metrics, with a predicted mask as input and a reference mask as target. The same properties can be read from the metric specifications (`MetricSpec`) directly. The following example generates the table from the attributes `reference`, `channels`, `direction`, `slice_mode` and `volume_mode`, where a scoring mode counts as supported when its attribute is a `ModeSupport`.
 
 ```python
 import pandas as pd
@@ -93,6 +93,10 @@ radimagenet_lpips       True      rgb  lower_is_better   True   False
                tp       True     gray       not_ranked   True    True
 ```
 
+### Channels
+
+The channel layout of a metric specification is a requirement on the shape of the tensor, not a decision about color. The layout `gray` delivers one channel, which is the normalized image for a grayscale file and its luma for a color file. The layout `rgb` delivers three channels, which are the normalized color channels of a color file or the single channel of a grayscale file repeated three times, because most learned backends expect three input channels. Whether chrominance enters a score is decided by the backend implementation of each metric and not by the framework. A deviation in color at equal luma is therefore invisible to every metric with the layout `gray`, and a metric with the layout `rgb` may or may not respond to it. [Loading Images](Loading-Images#color-images) describes how color files are decoded and how a pair of a color and a grayscale image is handled.
+
 ## Signal-Based Full-Reference Metrics
 
 The signal-based FR metrics compare the intensities or hand-crafted features of input and target without a trained network.
@@ -142,7 +146,7 @@ The metrics `clip_iqa_lung` and `clip_iqa_brain` apply the same principle with a
 
 The Blind/Referenceless Image Spatial Quality Evaluator (BRISQUE, `brisque`) describes an image by 36 natural scene statistics of locally normalized luminance coefficients and maps them to a quality score with a support vector regression trained on subjective ratings of distorted images. Lower values are better, and its dependence on the distortion types seen in training limits its transfer to other image domains ([Mittal, Moorthy and Bovik 2012](https://doi.org/10.1109/TIP.2012.2214050)).
 
-The Natural Image Quality Evaluator (NIQE, `niqe`) fits a multivariate Gaussian model to the same kind of statistics and reports its distance from a model of undistorted natural images. It needs neither distorted training images nor subjective ratings, and lower values are better ([Mittal, Soundararajan and Bovik 2013](https://doi.org/10.1109/LSP.2012.2227726)). In the current framework version `niqe` stays empty for inputs that consist of a single slice, as described in [Troubleshooting](Troubleshooting).
+The Natural Image Quality Evaluator (NIQE, `niqe`) fits a multivariate Gaussian model to the same kind of statistics and reports its distance from a model of undistorted natural images. It needs neither distorted training images nor subjective ratings, and lower values are better ([Mittal, Soundararajan and Bovik 2013](https://doi.org/10.1109/LSP.2012.2227726)).
 
 The Integrated Local Natural Image Quality Evaluator (IL-NIQE, `ilniqe`) extends NIQE by gradient, log-Gabor and color statistics and models the test image patch by patch instead of globally. Lower values are better ([Zhang, Zhang and Bovik 2015](https://doi.org/10.1109/TIP.2015.2426416)).
 

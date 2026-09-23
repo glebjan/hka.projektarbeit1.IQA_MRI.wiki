@@ -4,7 +4,7 @@ This page describes how raw intensities are mapped onto the value range that the
 
 ## Why the Loader Normalizes
 
-Every metric backend of the framework (pyiqa, DreamSim and MONAI) takes `float32` input in the range [0, 1] and converts it internally to the scale it needs, for example by multiplying by 255 or by applying the statistics of the network it was trained with. None of the backends normalizes an image on its own. Medical images, however, arrive in arbitrary units, such as the scanner-dependent intensities of a magnetic resonance image or Hounsfield units of a computed tomography image, so the loader has to decide which raw interval corresponds to [0, 1]. This decision is the normalization strategy (`Normalizer`) of a run, and it influences every score. It is passed to `evaluate()` as the argument `normalization` and defaults to `MinMax()`.
+Every metric backend of the framework (pyiqa, DreamSim and MONAI) takes `float32` input in the range [0, 1] and converts it internally to the scale it needs, for example by multiplying by 255 or by applying the statistics of the network it was trained with. None of the backends normalizes an image on its own. Medical images, however, arrive in arbitrary units, such as the scanner-dependent intensities of a magnetic resonance image or Hounsfield units of a computed tomography image, so the loader has to decide which raw interval corresponds to [0, 1]. This decision is the normalization strategy (`Normalizer`) of a run, and it influences every score. It is passed to `ImageLoader` and `load_pair()` as the argument `normalizer` and defaults to `MinMax()`.
 
 ## The Mapping
 
@@ -56,7 +56,7 @@ The module `iqaevaluator.normalization` provides five strategies. The following 
 
 `Mask()` binarizes label maps and probability maps at load time and produces a tensor with exactly the values 0 and 1. `Mask(label=k)` keeps only the label `k` of a multi-class map. [Segmentation Evaluation](Segmentation-Evaluation) describes the binarization rules. `Raw()` neither scales nor converts, so an integer instance map keeps its instance identifiers for the panoptic quality metric. It is not intended for segmentation masks, which belong to `Mask()`.
 
-The function `normalizer_from_name()` builds a strategy with default parameters from one of the names in `NORMALIZER_NAMES`, which are the choices of the command-line option `--normalization`.
+The function `normalizer_from_name()` builds a strategy with default parameters from one of the names in `NORMALIZER_NAMES`, so that a configuration file or a command-line tool of a study can select a strategy by name.
 
 ```python
 from iqaevaluator.normalization import NORMALIZER_NAMES, normalizer_from_name
@@ -80,6 +80,7 @@ Scaling input and target independently, each by its own extremes, would hide a u
 ```python
 from pathlib import Path
 from iqaevaluator.image_loader import load_pair
+from iqaevaluator.normalization import MinMax
 
 inp, tgt = load_pair(Path("data/generated/model_b/subject01_t1.nii.gz"), Path("data/reference/subject01_t1.nii.gz"))
 print(tgt.normalizer)
@@ -97,6 +98,8 @@ The input reaches up to 1461, while the target range ends at 1254, so the bright
 
 Scaling applies to the whole volume, never to a single slice. The tensor of one slice therefore depends on the rest of its volume, and the slice rows of one volume are not independent samples.
 
+A color image is scaled with one range for all three channels. `MinMax()` and `Percentile()` determine a single `lo` and a single `hi` from all values of the image, so `scale_lo` and `scale_hi` remain single numbers. A range per channel would stretch each channel to [0, 1] on its own and remove a color cast, which is exactly the deviation a comparison of color images is meant to detect. When `load_pair()` compares a color image with a grayscale image on luma, the range of the target is taken from its luma ([Loading Images](Loading-Images#color-images)).
+
 ## Logged Columns
 
 Every result row records how its values were scaled, so that a score can be traced back to its normalization. The following table lists the normalization columns of the result table.
@@ -110,19 +113,27 @@ Every result row records how its values were scaled, so that a score can be trac
 In an FR evaluation, `input_max` greater than `scale_hi` indicates that the input exceeds the range of the target and was clipped, and `input_min` smaller than `scale_lo` indicates the same at the lower end. The following example evaluates the brighter volume of `model_b` against its target with PSNR and SSIM under the default strategy and prints one slice.
 
 ```python
-from main import evaluate, MetricRegistry, PSNR, SSIM
+from iqaevaluator.evaluation_result import EvaluationResult
+from iqaevaluator.evaluator_factory import build_evaluator
+from iqaevaluator.metrics import PSNR, SSIM, MetricRegistry
 
 registry = MetricRegistry(PSNR, SSIM)
 columns = ["image_id", "normalization", "scale_lo", "scale_hi", "input_min", "input_max", "psnr", "ssim"]
-minmax = evaluate(Path("data/generated/model_b/subject01_t1.nii.gz"), Path("data/reference/subject01_t1.nii.gz"), registry=registry)
-row = minmax.to_frame().iloc[[5]]
+
+
+def score_model_b(normalizer):
+    image, target = load_pair(Path("data/generated/model_b/subject01_t1.nii.gz"),
+                              Path("data/reference/subject01_t1.nii.gz"), normalizer)
+    records = build_evaluator(image, target, registry, mode="slice").run_evaluation()
+    return EvaluationResult.from_records(records, registry).to_frame()
+
+
+row = score_model_b(MinMax()).iloc[[5]]
 print(row[columns].round(3).to_string())
 print(bool(row["input_max"].iloc[0] > row["scale_hi"].iloc[0]))
 ```
 
 ```text
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
             image_id normalization  scale_lo  scale_hi  input_min  input_max    psnr   ssim
 5  subject01_t1_s005        minmax       0.0    1254.0        0.0     1461.0  25.241  0.617
 True
@@ -131,38 +142,23 @@ True
 The same pair under `Percentile()` records a different name and a smaller range, because the 99.5th percentile of the target lies below its maximum. Every score of the row changes accordingly.
 
 ```python
-from main import Percentile
+from iqaevaluator.normalization import Percentile
 
-robust = evaluate(Path("data/generated/model_b/subject01_t1.nii.gz"), Path("data/reference/subject01_t1.nii.gz"), registry=registry, normalization=Percentile())
-print(robust.to_frame().iloc[[5]][columns].round(3).to_string())
+print(score_model_b(Percentile()).iloc[[5]][columns].round(3).to_string())
 ```
 
 ```text
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
             image_id        normalization  scale_lo  scale_hi  input_min  input_max    psnr   ssim
 5  subject01_t1_s005  percentile_0.5_99.5       0.0    1177.0        0.0     1461.0  24.734  0.598
 ```
 
-PSNR drops from 25.241 to 24.734 and SSIM from 0.617 to 0.598 for the same pair of images. Scores from runs with different strategies are therefore not comparable, and the column `normalization` identifies the strategy of each row. On the command line, the option `--normalization` selects the strategy by name. The reference script always registers all 18 metrics of `BUILTIN_METRICS`, so the following call is not executed as part of this page. Its output has the same structure as in [Quick Start](Quick-Start#command-line), and every row of the written report carries `percentile_0.5_99.5` in the column `normalization`.
-
-<!-- example: norun -->
-```bash
-python src/main.py data/png/generated data/png/reference --normalization percentile
-```
-
-```text
-[case01.png] tensor size: (1, 1, 128, 128)
-[case01.png] tensor size: (1, 1, 128, 128)
-...
-Report written: report/IXI661_report.csv
-```
+PSNR drops from 25.241 to 24.734 and SSIM from 0.617 to 0.598 for the same pair of images. Scores from runs with different strategies are therefore not comparable, and the column `normalization` identifies the strategy of each row.
 
 ## Empty Slices
 
 Each strategy also decides which slices carry nothing worth scoring. In slice mode, a slice is skipped and marked with `is_empty` only when it is empty in the input and, if a target is present, also in the target ([Core Concepts](Core-Concepts#data-flow)). A slice that is empty on one side only is scored, because it represents a real failure of the input.
 
-`Mask()` counts foreground voxels, so a slice is empty exactly when it contains no foreground voxel. All other shipped strategies use the heuristic `sparse_slices()`, which judges the raw intensities of the whole volume. It measures the span between the 0.5th and 99.5th percentiles of the volume, independent of the bounds of a `Percentile` strategy, so that a single spike voxel cannot shrink the span. A slice is empty when its standard deviation is below 0.1 % of that span, or when its mean lies less than 0.1 % of the span above the lower percentile of the volume. The second criterion also marks a slice whose intensities fluctuate but stay at the floor of the volume on average. When the foreground occupies less than 0.5 % of the volume, the percentile span collapses to zero, the extremes of the volume are used instead and only the standard deviation criterion applies, because the mean of a slice in such a sparse image lies close to the floor by construction. In a constant volume every slice counts as empty.
+`Mask()` counts foreground voxels, so a slice is empty exactly when it contains no foreground voxel. All other shipped strategies use the heuristic `sparse_slices()`, which judges the raw intensities of the whole volume. For a color image the loader passes the luma of the raw channels, so the thresholds of the heuristic keep the meaning they have for grayscale images. It measures the span between the 0.5th and 99.5th percentiles of the volume, independent of the bounds of a `Percentile` strategy, so that a single spike voxel cannot shrink the span. A slice is empty when its standard deviation is below 0.1 % of that span, or when its mean lies less than 0.1 % of the span above the lower percentile of the volume. The second criterion also marks a slice whose intensities fluctuate but stay at the floor of the volume on average. When the foreground occupies less than 0.5 % of the volume, the percentile span collapses to zero, the extremes of the volume are used instead and only the standard deviation criterion applies, because the mean of a slice in such a sparse image lies close to the floor by construction. In a constant volume every slice counts as empty.
 
 ```python
 from iqaevaluator.normalization import sparse_slices
@@ -180,7 +176,7 @@ Slices 0 and 11 are empty in the target, but the noise of the `model_b` input fi
 
 ## Custom Strategies
 
-A custom strategy is any object with the attribute `name` and the methods `range_of`, `apply` and `empty_slices`, as defined by the protocol `Normalizer`. The method `range_of(raw)` returns the `IntensityRange` mapped onto [0, 1] or `None` when nothing is scaled, `apply(raw, source=...)` returns the tensor of shape `(D, H, W)`, and `empty_slices(raw)` returns one Boolean flag per slice. The argument `source` carries the file name for messages. The helper functions `scale()` and `sparse_slices()` let a strategy reuse the shared mapping and the shipped heuristic for empty slices. The following strategy maps the interval of three standard deviations around the mean of the image onto [0, 1].
+A custom strategy is any object with the attribute `name` and the methods `range_of`, `apply` and `empty_slices`, as defined by the protocol `Normalizer`. The method `range_of(raw)` returns the `IntensityRange` mapped onto [0, 1] or `None` when nothing is scaled, `apply(raw, source=...)` returns a tensor of the shape it receives, `(D, H, W)` for a grayscale image and `(D, H, W, 3)` for a color image, and `empty_slices(raw)` returns one Boolean flag per slice of a grayscale array. The loader moves the channel axis itself and hands `empty_slices` the luma of a color image, so a strategy works elementwise and needs no knowledge of channels. The argument `source` carries the file name for messages. The helper functions `scale()` and `sparse_slices()` let a strategy reuse the shared mapping and the shipped heuristic for empty slices. The following strategy maps the interval of three standard deviations around the mean of the image onto [0, 1].
 
 ```python
 from dataclasses import dataclass
@@ -201,14 +197,11 @@ class ZScoreClip:
         return sparse_slices(raw)
 
 print(isinstance(ZScoreClip(), Normalizer))
-custom = evaluate(Path("data/generated/model_b/subject01_t1.nii.gz"), Path("data/reference/subject01_t1.nii.gz"), registry=registry, normalization=ZScoreClip())
-print(custom.to_frame().iloc[[5]][columns].round(3).to_string())
+print(score_model_b(ZScoreClip()).iloc[[5]][columns].round(3).to_string())
 ```
 
 ```text
 True
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
             image_id normalization  scale_lo  scale_hi  input_min  input_max    psnr   ssim
 5  subject01_t1_s005   zscore_clip  -880.204  1389.009        0.0     1461.0  30.201  0.866
 ```

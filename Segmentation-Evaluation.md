@@ -1,6 +1,6 @@
 # Segmentation Evaluation
 
-This page describes how segmentation masks are evaluated. It explains the loading of masks with the normalization strategy `Mask()`, the evaluation of multi-class label maps one class at a time, the loading of probability maps and of instance maps, the policy for empty masks, the units of the distance metrics, the aggregation of per-slice results into per-volume numbers and the error that an unsuitable strategy produces. The [Metric Catalog](Metric-Catalog#segmentation-metrics) describes the 11 segmentation metrics themselves, and [Scoring Modes](Scoring-Modes) explains how their units change between slice mode and volume mode. The reference script `src/main.py` always registers `BUILTIN_METRICS`, so segmentation metrics are evaluated from Python as shown on this page.
+This page describes how segmentation masks are evaluated. It explains the loading of masks with the normalization strategy `Mask()`, the evaluation of multi-class label maps one class at a time, masks stored as color images, the loading of probability maps and of instance maps, the policy for empty masks, the units of the distance metrics, the aggregation of per-slice results into per-volume numbers and the error that an unsuitable strategy produces. The [Metric Catalog](Metric-Catalog#segmentation-metrics) describes the 11 segmentation metrics themselves, and [Scoring Modes](Scoring-Modes) explains how their units change between slice mode and volume mode. The examples use the function `run()` of [Quick Start](Quick-Start#evaluating-a-directory), which this page defines in its first example, and each directory holds one mask.
 
 ## Loading Masks
 
@@ -17,18 +17,44 @@ A 0/255 mask in the Portable Network Graphics (PNG) format and a 0/1 mask in the
 
 ```python
 from pathlib import Path
-from main import evaluate, MetricRegistry, Mask, SEGMENTATION_METRICS
+
+from iqaevaluator.evaluation_result import EvaluationResult
+from iqaevaluator.evaluator_factory import build_evaluator
+from iqaevaluator.image_loader import ImageLoader, find_matching_target, list_images, load_pair
+from iqaevaluator.metrics import SEGMENTATION_METRICS, MetricRegistry
+from iqaevaluator.normalization import Mask, MinMax
+
+
+def run(inputs, targets=None, *, registry, mode="slice", normalization=MinMax(), source_model=None):
+    """Evaluate every image under the directory `inputs` against its match under `targets`."""
+    applicable, skipped = registry.select(mode)
+    for item in skipped:
+        print(f"skipped {item.name}: this metric {item.reason}")
+    run_registry = MetricRegistry(*applicable)
+    available = list_images(targets) if targets is not None else []
+    records = []
+    for path in list_images(inputs):
+        match = find_matching_target(path, available)
+        try:
+            if match is not None:
+                image, target = load_pair(path, match, normalization)
+            else:
+                image, target = ImageLoader(path, normalization), None
+            evaluator = build_evaluator(image, target, run_registry, mode, source_model)
+            records += evaluator.run_evaluation()
+        except ValueError as exc:
+            print(f"[{path.name}] not evaluated: {exc}")
+    return EvaluationResult.from_records(records, run_registry)
+
 
 registry = MetricRegistry(*SEGMENTATION_METRICS)
 names = [spec.name for spec in SEGMENTATION_METRICS]
-masks = evaluate(Path("data/masks/predicted/subject01_seg.nii.gz"), Path("data/masks/reference/subject01_seg.nii.gz"), registry=registry, normalization=Mask())
+masks = run(Path("data/masks/predicted"), Path("data/masks/reference"), registry=registry, normalization=Mask())
 frame = masks.to_frame()
 print(frame[["image_id", "normalization", "is_empty"] + names].iloc[[0, 1, 5, 6, 11]].round(3).to_string())
 ```
 
 ```text
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
               image_id normalization  is_empty   dice  hausdorff95  nsd   assd  panoptic_quality  boundary_iou     vs  vs_signed  v_pred    v_gt      tp
 0   subject01_seg_s000          mask      True    NaN          NaN  NaN    NaN               NaN           NaN    NaN        NaN     NaN     NaN     NaN
 1   subject01_seg_s001          mask     False  0.761        2.828  0.0  2.410             0.614         0.343  0.761     -0.478   280.0   456.0   280.0
@@ -44,16 +70,14 @@ Under `Mask()` every non-zero label is foreground, so this run scores brain and 
 A multi-class label map is evaluated one class per run. `Mask(label=k)` keeps only the voxels with the value `k`, writes `mask_label_<k>` into the column `normalization`, and a slice without that class on either side counts as empty. There is no one-hot path. Every adapter requires a single channel and rejects a batch with more than one channel with a `ValueError` whose message points to `Mask(label=k)`. The following example scores the lesion, label 2, with the Dice Similarity Coefficient (DSC), the Hausdorff Distance 95 (HD95) and the three voxel counts.
 
 ```python
-from main import DICE, HAUSDORFF95, V_PRED, V_GT, TP
+from iqaevaluator.metrics import DICE, HAUSDORFF95, TP, V_GT, V_PRED
 
 counts = MetricRegistry(DICE, HAUSDORFF95, V_PRED, V_GT, TP)
-lesion = evaluate(Path("data/masks/predicted/subject01_seg.nii.gz"), Path("data/masks/reference/subject01_seg.nii.gz"), registry=counts, normalization=Mask(label=2))
+lesion = run(Path("data/masks/predicted"), Path("data/masks/reference"), registry=counts, normalization=Mask(label=2))
 print(lesion.to_frame()[["image_id", "normalization", "is_empty", "dice", "hausdorff95", "v_pred", "v_gt", "tp"]].iloc[[2, 3, 5, 8, 9]].round(3).to_string())
 ```
 
 ```text
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
              image_id normalization  is_empty   dice  hausdorff95  v_pred   v_gt     tp
 2  subject01_seg_s002  mask_label_2      True    NaN          NaN     NaN    NaN    NaN
 3  subject01_seg_s003  mask_label_2     False  0.265          5.0    49.0   49.0   13.0
@@ -69,18 +93,35 @@ The lesion occupies slices 3 to 8 only, so the other slices are empty in both ma
 A two-dimensional mask stored as PNG with the values 0 and 255 is loaded with the same strategy. The following example scores a PNG pair that was cut from slice 6 of the NIfTI masks above.
 
 ```python
-png = evaluate(Path("data/masks/png/predicted/case01_mask.png"), Path("data/masks/png/reference/case01_mask.png"), registry=counts, normalization=Mask())
+png = run(Path("data/masks/png/predicted"), Path("data/masks/png/reference"), registry=counts, normalization=Mask())
 print(png.to_frame()[["image_id", "dice", "hausdorff95", "v_pred", "v_gt", "tp"]].round(3).to_string())
 ```
 
 ```text
-[case01_mask.png] tensor size: (1, 1, 128, 128)
-[case01_mask.png] tensor size: (1, 1, 128, 128)
            image_id  dice  hausdorff95  v_pred    v_gt      tp
 0  case01_mask_s000  0.94        2.828  5416.0  6104.0  5416.0
 ```
 
 The counts and scores equal those of slice 6 in the NIfTI run, because both files binarize to the same mask. The PNG file has no spacing, so `hausdorff95` is in voxels, as in every run in slice mode.
+
+## Color Masks
+
+A mask is sometimes stored as a color image, for example after an export from a viewer. Under `Mask()` and `Raw()` the loader accepts such a file only when its three channels are identical, and it then keeps one channel without a message. A file whose channels differ is refused, because mixing the channels of a colored rendering would invent labels that were never there, and the segmentation metrics would return plausible but wrong values. The directory `data/masks/png_rgb/reference` holds the reference mask of the previous section stored as red-green-blue (RGB) image with three equal channels, and `data/masks/png_rgb/predicted` holds a rendering in which the brain is red and the lesion is yellow.
+
+```python
+reference_rgb = ImageLoader(Path("data/masks/png_rgb/reference/case01_mask.png"), Mask())
+print(reference_rgb.channels, tuple(reference_rgb.tensor.shape))
+colored = run(Path("data/masks/png_rgb/predicted"), Path("data/masks/png_rgb/reference"), registry=counts, normalization=Mask())
+print(len(colored.to_frame()))
+```
+
+```text
+1 (1, 1, 128, 128)
+[case01_mask.png] not evaluated: [case01_mask.png] this is a colour image, and a mask or instance map must be unambiguous. Supply it as a single-channel file (a 0/1 or 0/255 mask, or an integer label map) instead of a coloured rendering.
+0
+```
+
+The remedy is a single-channel file, either a 0/1 or 0/255 mask or an integer label map, which `Mask(label=k)` then splits into classes ([Multi-Class Label Maps](#multi-class-label-maps)).
 
 ## Probability Maps
 
@@ -88,36 +129,31 @@ A float array with fractional values is a probability map and is cut at `thresho
 
 ```python
 for threshold in (0.5, 0.8):
-    probability = evaluate(Path("data/masks/probability/subject01_seg.nii.gz"), Path("data/masks/reference/subject01_seg.nii.gz"), registry=counts, normalization=Mask(threshold=threshold))
+    probability = run(Path("data/masks/probability"), Path("data/masks/reference"), registry=counts, normalization=Mask(threshold=threshold))
     print(threshold)
     print(probability.aggregate_volumes()[["v_pred", "v_gt", "tp", "dice"]].round(3).to_string())
 ```
 
 ```text
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
 0.5
                 v_pred     v_gt       tp  dice
 image_id                                      
 subject01_seg  38440.0  38440.0  38440.0   1.0
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
 0.8
                 v_pred     v_gt       tp   dice
 image_id                                       
 subject01_seg  35840.0  38440.0  35840.0  0.965
 ```
 
-At the threshold 0.5 the probability map reproduces the reference exactly, and at 0.8 the mask shrinks and the Dice value drops to 0.965. Values outside [0, 1] are rejected, because they usually mean raw logits without a sigmoid activation, and `label` combined with a probability map is rejected as well. In both cases `Mask()` raises during loading, and `evaluate()` reports the file as failed.
+At the threshold 0.5 the probability map reproduces the reference exactly, and at 0.8 the mask shrinks and the Dice value drops to 0.965. Values outside [0, 1] are rejected, because they usually mean raw logits without a sigmoid activation, and `label` combined with a probability map is rejected as well. In both cases `Mask()` raises a `ValueError` during loading, and `run()` reports the file as not evaluated.
 
 ```python
-failed = evaluate(Path("data/masks/probability/subject01_seg.nii.gz"), Path("data/masks/reference/subject01_seg.nii.gz"), registry=counts, normalization=Mask(label=1))
+failed = run(Path("data/masks/probability"), Path("data/masks/reference"), registry=counts, normalization=Mask(label=1))
 print(len(failed.to_frame()))
 ```
 
 ```text
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
-[data/masks/probability/subject01_seg.nii.gz] evaluation failed: [subject01_seg.nii.gz] as_mask got label=1, which selects one class of an integer-valued label map, but this float array holds fractional, negative or non-finite values (a probability map?). Drop label to threshold it, or pass a label map.
+[subject01_seg.nii.gz] not evaluated: [subject01_seg.nii.gz] as_mask got label=1, which selects one class of an integer-valued label map, but this float array holds fractional, negative or non-finite values (a probability map?). Drop label to threshold it, or pass a label map.
 0
 ```
 
@@ -126,16 +162,15 @@ print(len(failed.to_frame()))
 The Panoptic Quality (PQ) evaluates instances, so it needs a map in which every object carries its own integer identifier. Such a map is loaded with `Raw()`, which keeps the stored values and data type. Among the segmentation metrics, only `panoptic_quality` accepts a `Raw()` tensor, and every other metric rejects it unless it happens to be binary, so `Raw()` is intended for instance maps and not for segmentation masks. The adapter requires finite, integer-valued, single-channel tensors and applies the same empty-mask policy as `dice`. The following example loads two instance maps of six and five cells with `Raw()` in volume mode. The prediction drops one cell, shifts every cell by two voxels and shrinks one of them.
 
 ```python
-from main import Raw, PANOPTIC_QUALITY
+from iqaevaluator.metrics import PANOPTIC_QUALITY
+from iqaevaluator.normalization import Raw
 from iqaevaluator.segmentation_metrics.monai_metrics import panoptic_quality_metric
 
-instances = evaluate(Path("data/instances/predicted/cells01.nii.gz"), Path("data/instances/reference/cells01.nii.gz"), registry=MetricRegistry(PANOPTIC_QUALITY), mode="volume", normalization=Raw())
+instances = run(Path("data/instances/predicted"), Path("data/instances/reference"), registry=MetricRegistry(PANOPTIC_QUALITY), mode="volume", normalization=Raw())
 print(instances.to_frame()[["image_id", "normalization", "panoptic_quality"]].round(3).to_string())
 ```
 
 ```text
-[cells01.nii.gz] tensor size: (4, 1, 96, 96)
-[cells01.nii.gz] tensor size: (4, 1, 96, 96)
   image_id normalization  panoptic_quality
 0  cells01           raw             0.524
 ```
@@ -144,29 +179,23 @@ The score is the product of the segmentation quality, the mean intersection over
 
 ```python
 for factor in ("sq", "rq"):
-    part = evaluate(Path("data/instances/predicted/cells01.nii.gz"), Path("data/instances/reference/cells01.nii.gz"), registry=MetricRegistry(panoptic_quality_metric(metric_name=factor)), mode="volume", normalization=Raw())
+    part = run(Path("data/instances/predicted"), Path("data/instances/reference"), registry=MetricRegistry(panoptic_quality_metric(metric_name=factor)), mode="volume", normalization=Raw())
     print(factor, round(part.to_frame()["panoptic_quality"].iloc[0], 3))
 ```
 
 ```text
-[cells01.nii.gz] tensor size: (4, 1, 96, 96)
-[cells01.nii.gz] tensor size: (4, 1, 96, 96)
 sq 0.721
-[cells01.nii.gz] tensor size: (4, 1, 96, 96)
-[cells01.nii.gz] tensor size: (4, 1, 96, 96)
 rq 0.727
 ```
 
 The product of 0.721 and 0.727 gives the PQ of 0.524 above. A binary mask loaded with `Mask()` is accepted by the adapter as well and is scored as a single instance, so its PQ reduces to an IoU-based score of the whole foreground. The following example loads the same instance maps with `Mask()`, which merges all cells into one instance.
 
 ```python
-merged = evaluate(Path("data/instances/predicted/cells01.nii.gz"), Path("data/instances/reference/cells01.nii.gz"), registry=MetricRegistry(PANOPTIC_QUALITY), mode="volume", normalization=Mask())
+merged = run(Path("data/instances/predicted"), Path("data/instances/reference"), registry=MetricRegistry(PANOPTIC_QUALITY), mode="volume", normalization=Mask())
 print(merged.to_frame()[["image_id", "normalization", "panoptic_quality"]].round(3).to_string())
 ```
 
 ```text
-[cells01.nii.gz] tensor size: (4, 1, 96, 96)
-[cells01.nii.gz] tensor size: (4, 1, 96, 96)
   image_id normalization  panoptic_quality
 0  cells01          mask             0.566
 ```
@@ -205,17 +234,11 @@ write_mask("ref_empty", "reference", False)
 write_mask("both_empty", "predicted", False)
 write_mask("both_empty", "reference", False)
 
-policy = evaluate(root / "predicted", root / "reference", registry=registry, mode="volume", normalization=Mask())
+policy = run(root / "predicted", root / "reference", registry=registry, mode="volume", normalization=Mask())
 print(policy.to_frame()[["image_id"] + names].to_string())
 ```
 
 ```text
-[both_empty.nii.gz] tensor size: (4, 1, 16, 16)
-[both_empty.nii.gz] tensor size: (4, 1, 16, 16)
-[pred_empty.nii.gz] tensor size: (4, 1, 16, 16)
-[pred_empty.nii.gz] tensor size: (4, 1, 16, 16)
-[ref_empty.nii.gz] tensor size: (4, 1, 16, 16)
-[ref_empty.nii.gz] tensor size: (4, 1, 16, 16)
      image_id  dice hausdorff95  nsd  assd  panoptic_quality  boundary_iou   vs  vs_signed  v_pred   v_gt   tp
 0  both_empty   NaN        None  NaN  None               NaN           NaN  NaN        NaN     0.0    0.0  0.0
 1  pred_empty   0.0        None  0.0  None               0.0           0.0  0.0       -2.0     0.0  256.0  0.0
@@ -225,18 +248,12 @@ print(policy.to_frame()[["image_id"] + names].to_string())
 `NaN` and `None` both denote an empty value. pandas shows `None` for the columns `hausdorff95` and `assd` because no row of this run holds a number in them. The following example evaluates the same pairs in slice mode and condenses them per volume. The slices of the pair with both masks empty are skipped, and their counts are filled with zeros in the aggregation, so the Dice value of that volume stays empty because its denominator is zero.
 
 ```python
-policy_slices = evaluate(root / "predicted", root / "reference", registry=registry, normalization=Mask())
+policy_slices = run(root / "predicted", root / "reference", registry=registry, normalization=Mask())
 print(policy_slices.to_frame()[["image_id", "is_empty", "dice", "hausdorff95", "vs_signed", "v_pred", "v_gt", "tp"]].iloc[[0, 4, 8]].to_string())
 print(policy_slices.aggregate_volumes().to_string())
 ```
 
 ```text
-[both_empty.nii.gz] tensor size: (4, 1, 16, 16)
-[both_empty.nii.gz] tensor size: (4, 1, 16, 16)
-[pred_empty.nii.gz] tensor size: (4, 1, 16, 16)
-[pred_empty.nii.gz] tensor size: (4, 1, 16, 16)
-[ref_empty.nii.gz] tensor size: (4, 1, 16, 16)
-[ref_empty.nii.gz] tensor size: (4, 1, 16, 16)
           image_id  is_empty  dice  hausdorff95  vs_signed  v_pred  v_gt   tp
 0  both_empty_s000      True   NaN          NaN        NaN     NaN   NaN  NaN
 4  pred_empty_s000     False   0.0          NaN       -2.0     0.0  64.0  0.0
@@ -250,10 +267,10 @@ ref_empty    256.0    0.0  0.0   0.0  0.0        2.0
 
 ## Distances and Spacing
 
-The distance metrics `hausdorff95`, `assd` and `nsd` convert voxel counts into physical units only when a spacing is available. Slice mode passes no spacing, so their values are in voxels. Volume mode passes the spacing of the file, so their values are in millimeters, and `boundary_iou` measures its band in physical units as well. When a metric is built for volume mode without a spacing, the builder prints a warning and counts in voxels. This happens only when a metric is requested from the registry directly, because `evaluate()` scores in volume mode only files that carry a spacing. The following example requests both instances without a spacing.
+The distance metrics `hausdorff95`, `assd` and `nsd` convert voxel counts into physical units only when a spacing is available. Slice mode passes no spacing, so their values are in voxels. Volume mode passes the spacing of the file, so their values are in millimeters, and `boundary_iou` measures its band in physical units as well. When a metric is built for volume mode without a spacing, the builder prints a warning and counts in voxels. This happens only when a metric is requested from the registry directly, because `VolumeEvaluator` accepts only volumetric files, and a file counts as volumetric only when it carries a spacing. The following example requests both instances without a spacing.
 
 ```python
-from main import BOUNDARY_IOU
+from iqaevaluator.metrics import BOUNDARY_IOU
 
 direct = MetricRegistry(HAUSDORFF95, BOUNDARY_IOU)
 hausdorff = direct.get_metric("hausdorff95", "volume", None)
@@ -271,24 +288,20 @@ An explicit `spacing` passed to a MONAI builder always wins over the spacing of 
 
 ```python
 from iqaevaluator.segmentation_metrics.monai_metrics import hausdorff95_metric, average_surface_distance_metric, normalized_surface_dice_metric
-from main import ASSD, NSD
+from iqaevaluator.metrics import ASSD, NSD
 
 distance_columns = ["image_id", "hausdorff95", "assd", "nsd"]
-pair = (Path("data/masks/predicted/subject01_seg.nii.gz"), Path("data/masks/reference/subject01_seg.nii.gz"))
-millimeters = evaluate(*pair, registry=MetricRegistry(HAUSDORFF95, ASSD, NSD), mode="volume", normalization=Mask())
+pair = (Path("data/masks/predicted"), Path("data/masks/reference"))
+millimeters = run(*pair, registry=MetricRegistry(HAUSDORFF95, ASSD, NSD), mode="volume", normalization=Mask())
 print(millimeters.to_frame()[distance_columns].round(3).to_string())
 unit = [1.0, 1.0, 1.0]
-voxels = evaluate(*pair, registry=MetricRegistry(hausdorff95_metric(spacing=unit), average_surface_distance_metric(spacing=unit), normalized_surface_dice_metric(spacing=unit)), mode="volume", normalization=Mask())
+voxels = run(*pair, registry=MetricRegistry(hausdorff95_metric(spacing=unit), average_surface_distance_metric(spacing=unit), normalized_surface_dice_metric(spacing=unit)), mode="volume", normalization=Mask())
 print(voxels.to_frame()[distance_columns].round(3).to_string())
 ```
 
 ```text
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
         image_id  hausdorff95   assd   nsd
 0  subject01_seg        2.546  0.578  0.75
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
         image_id  hausdorff95   assd   nsd
 0  subject01_seg          2.0  0.412  0.95
 ```
@@ -312,13 +325,11 @@ subject01_seg  33320.0  38440.0  33320.0  0.929  0.929     -0.143
 Only metrics that can be rebuilt from per-slice counts appear. Distance and perceptual metrics such as `hausdorff95`, `assd`, `nsd`, `panoptic_quality`, `boundary_iou` or `lpips` cannot be reconstructed from per-slice values and are left out rather than averaged. Per-volume values of these metrics require a run in volume mode. The following example scores the same pair in volume mode and shows that the Dice value of the aggregation agrees with the Dice value of the whole volume, while `nsd` and `hausdorff95` differ from every per-slice value.
 
 ```python
-whole = evaluate(*pair, registry=registry, mode="volume", normalization=Mask())
+whole = run(*pair, registry=registry, mode="volume", normalization=Mask())
 print(whole.to_frame()[["image_id", "scoring", "dice", "hausdorff95", "nsd", "vs", "vs_signed", "v_pred", "v_gt", "tp"]].round(3).to_string())
 ```
 
 ```text
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
         image_id scoring   dice  hausdorff95   nsd     vs  vs_signed   v_pred     v_gt       tp
 0  subject01_seg  volume  0.929        2.546  0.75  0.929     -0.143  33320.0  38440.0  33320.0
 ```
@@ -331,15 +342,13 @@ try:
 except ValueError as error:
     print(error)
 try:
-    evaluate(*pair, registry=MetricRegistry(DICE), normalization=Mask()).aggregate_volumes()
+    run(*pair, registry=MetricRegistry(DICE), normalization=Mask()).aggregate_volumes()
 except ValueError as error:
     print(error)
 ```
 
 ```text
 This report was already scored one row per volume, so there is nothing left to aggregate. Use to_frame() to read it.
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
 Volume-level numbers are built from the voxel counts v_pred, v_gt and tp, and this report has no v_pred, v_gt, tp column. Add the counting metrics to the registry and run again: MetricRegistry(..., V_PRED, V_GT, TP).
 ```
 
@@ -350,15 +359,11 @@ A count is missing only when the metric failed on that slice. Nothing about the 
 Every binary segmentation metric checks its input with `require_binary` and `require_single_channel`. A probability map loaded with `MinMax()` or a label map loaded with `Raw()` is not binary, so the metric raises, the evaluator reports the batch as failed and leaves the values empty ([Core Concepts](Core-Concepts#fault-tolerance)). The following example loads the probability map with the default strategy.
 
 ```python
-from main import MinMax
-
-unsuitable = evaluate(Path("data/masks/probability/subject01_seg.nii.gz"), Path("data/masks/reference/subject01_seg.nii.gz"), registry=MetricRegistry(DICE), normalization=MinMax())
+unsuitable = run(Path("data/masks/probability"), Path("data/masks/reference"), registry=MetricRegistry(DICE), normalization=MinMax())
 print(unsuitable.to_frame()[["image_id", "dice"]].head(2).to_string())
 ```
 
 ```text
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_seg.nii.gz] tensor size: (12, 1, 128, 128)
 [data/masks/probability/subject01_seg.nii.gz] metric 'dice' batch failed: dice expects a binary mask with values in {0, 1}; load masks with normalization.Mask()
              image_id  dice
 0  subject01_seg_s000   NaN

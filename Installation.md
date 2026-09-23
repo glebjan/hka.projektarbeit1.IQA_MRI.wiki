@@ -52,12 +52,11 @@ Several learning-based metrics depend on pretrained weights, which are obtained 
 
 ## Working Directory
 
-All relative paths in `iqaevaluator/constants.py` resolve against the current working directory. These are `RESNET50` (`models/RadImageNet_pytorch/ResNet50.pt`), `DREAMSIM_CACHE` (`models/dreamsim`) and `REPORT` (`report/IXI661_report.csv`), so every command runs from the repository root. The function `evaluate()` is defined in the reference script `src/main.py`, which is not part of the installed package. For `from main import evaluate` to work, the directory `src` is added to `PYTHONPATH`. All examples in this wiki assume the following preparation in the repository root.
+The package is installed in editable mode into `.venv`, so `import iqaevaluator` works from any directory. All relative paths in `iqaevaluator/constants.py` nevertheless resolve against the current working directory. These are `RESNET50` (`models/RadImageNet_pytorch/ResNet50.pt`), `DREAMSIM_CACHE` (`models/dreamsim`) and `REPORT` (`report/report.csv`), so every evaluation runs from the repository root. All examples in this wiki assume the following preparation in the repository root.
 
 <!-- example: norun -->
 ```bash
 source .venv/bin/activate
-export PYTHONPATH=src
 ```
 
 ## Device

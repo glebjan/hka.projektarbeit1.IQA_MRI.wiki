@@ -4,38 +4,62 @@ This page describes the result of an evaluation run. It explains the result obje
 
 ## The Result Object
 
-Every call of `evaluate()` returns an `EvaluationResult`, which holds the records (`ImageEvaluatorRecord`) of all evaluated files together with the registry of the run. The object writes nothing to disk by itself. The following table lists its methods.
+Every run ends in an `EvaluationResult`, which holds the records (`ImageEvaluatorRecord`) of all evaluated files together with the registry of the run. The object writes nothing to disk by itself. The following table lists its methods.
 
 | Method | Effect |
 |---|---|
 | `to_frame()` | Returns all records as a pandas DataFrame with the fixed columns in record order followed by one column per non-builtin metric specification of the registry. No file is written. |
-| `generate_report(report_path=REPORT)` | Calls `to_frame()`, creates the parent directories of the path, writes the frame as CSV without the index, prints `CSV written: <path>` and returns the frame. The default path is `constants.REPORT`, which is `report/IXI661_report.csv` relative to the working directory. |
+| `generate_report(report_path=REPORT)` | Calls `to_frame()`, creates the parent directories of the path, writes the frame as CSV without the index, prints `CSV written: <path>` and returns the frame. The default path is `constants.REPORT`, which is `report/report.csv` relative to the working directory. |
 | `aggregate_volumes()` | Condenses a per-slice run of the segmentation metrics into per-volume numbers by summing the voxel counts before forming ratios, as described in [Segmentation Evaluation](Segmentation-Evaluation#aggregating-slice-results). |
-| `EvaluationResult.from_records(records, registry)` | Builds a result from a flat list of records returned by one or more evaluators and the registry they used. This is the constructor for code that drives the evaluators itself, as shown in [Core Concepts](Core-Concepts#data-flow). |
+| `EvaluationResult.from_records(records, registry)` | Builds a result from a flat list of records returned by one or more evaluators and the registry they used. This is the constructor of every result, as shown in [Core Concepts](Core-Concepts#data-flow) and in the function `run()` of [Quick Start](Quick-Start#evaluating-a-directory). |
 
-The following example evaluates the two volumes of `model_a` against the target volumes with Peak Signal-to-Noise Ratio (PSNR) and Structural Similarity Index Measure (SSIM) and lists the columns of the table.
+The following example evaluates the two volumes of `model_a` against the target volumes with Peak Signal-to-Noise Ratio (PSNR) and Structural Similarity Index Measure (SSIM) through the function `run()` of [Quick Start](Quick-Start#evaluating-a-directory), which this page defines in its first example, and lists the columns of the table.
 
 ```python
 from pathlib import Path
-from main import evaluate, MetricRegistry, PSNR, SSIM
+
+from iqaevaluator.evaluation_result import EvaluationResult
+from iqaevaluator.evaluator_factory import build_evaluator
+from iqaevaluator.image_loader import ImageLoader, find_matching_target, list_images, load_pair
+from iqaevaluator.metrics import PSNR, SSIM, MetricRegistry
+from iqaevaluator.normalization import MinMax
+
+
+def run(inputs, targets=None, *, registry, mode="slice", normalization=MinMax(), source_model=None):
+    """Evaluate every image under the directory `inputs` against its match under `targets`."""
+    applicable, skipped = registry.select(mode)
+    for item in skipped:
+        print(f"skipped {item.name}: this metric {item.reason}")
+    run_registry = MetricRegistry(*applicable)
+    available = list_images(targets) if targets is not None else []
+    records = []
+    for path in list_images(inputs):
+        match = find_matching_target(path, available)
+        try:
+            if match is not None:
+                image, target = load_pair(path, match, normalization)
+            else:
+                image, target = ImageLoader(path, normalization), None
+            evaluator = build_evaluator(image, target, run_registry, mode, source_model)
+            records += evaluator.run_evaluation()
+        except ValueError as exc:
+            print(f"[{path.name}] not evaluated: {exc}")
+    return EvaluationResult.from_records(records, run_registry)
+
 
 registry = MetricRegistry(PSNR, SSIM)
-model_a = evaluate(Path("data/generated/model_a"), Path("data/reference"), registry=registry)
+model_a = run(Path("data/generated/model_a"), Path("data/reference"), registry=registry)
 df = model_a.to_frame()
 print(df.shape)
 print(list(df.columns))
 ```
 
 ```text
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject02_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject02_t1.nii.gz] tensor size: (12, 1, 128, 128)
-(24, 30)
-['image_id', 'source_model', 'mode', 'scoring', 'slice_index', 'is_empty', 'normalization', 'scale_lo', 'scale_hi', 'input_min', 'input_max', 'psnr', 'ssim', 'lpips', 'dists', 'radimagenet_lpips', 'fsim', 'gmsd', 'vsi', 'dreamsim', 'clipiqa', 'clip_iqa_lung', 'clip_iqa_brain', 'brisque', 'niqe', 'musiq', 'maniqa', 'paq2piq', 'piqe', 'ilniqe']
+(24, 31)
+['image_id', 'source_model', 'mode', 'scoring', 'slice_index', 'is_empty', 'normalization', 'scale_lo', 'scale_hi', 'input_min', 'input_max', 'channels', 'psnr', 'ssim', 'lpips', 'dists', 'radimagenet_lpips', 'fsim', 'gmsd', 'vsi', 'dreamsim', 'clipiqa', 'clip_iqa_lung', 'clip_iqa_brain', 'brisque', 'niqe', 'musiq', 'maniqa', 'paq2piq', 'piqe', 'ilniqe']
 ```
 
-The table has one row per slice and 30 columns although only two metrics were registered. The 19 built-in metric columns are fields of the record and exist in every table, and a column of a metric that was not registered stays empty.
+The table has one row per slice and 31 columns although only two metrics were registered. The 19 built-in metric columns are fields of the record and exist in every table, and a column of a metric that was not registered stays empty.
 
 ## Columns
 
@@ -52,15 +76,15 @@ The columns follow the fields of `ImageEvaluatorRecord` in declaration order. Th
 | `normalization` | Name of the normalization strategy used while loading. |
 | `scale_lo`, `scale_hi` | Bounds of the range mapped onto [0, 1], taken from the target in a Full-Reference (FR) evaluation, empty under strategies without a fixed range such as `Mask()` and `Raw()` ([Normalization](Normalization#logged-columns)). |
 | `input_min`, `input_max` | Raw extremes of the input before normalization. |
+| `channels` | Number of channels of the input after pairing, 1 for a grayscale image and 3 for a color image ([Loading Images](Loading-Images#color-images)). The value states what was available to the metrics, not what an individual metric used. |
 | `psnr`, `ssim`, `lpips`, `dists`, `radimagenet_lpips`, `fsim`, `gmsd`, `vsi`, `dreamsim` | The nine built-in FR metrics, empty without a target, without registration or after a failure. |
 | `clipiqa`, `clip_iqa_lung`, `clip_iqa_brain`, `brisque`, `niqe`, `musiq`, `maniqa`, `paq2piq`, `piqe`, `ilniqe` | The ten built-in No-Reference (NR) metrics, empty without registration or after a failure. |
 | Columns from `extra` | One column per non-builtin metric specification of the registry, named after the metric, placed after the fixed columns. The values come from the field `extra` of the record. |
 
-The 11 segmentation metrics of `SEGMENTATION_METRICS`, every DreamSim configuration other than the default `dreamsim` and every user-registered metric have `builtin=False` in their specification and therefore appear as extra columns. The names of the extra columns come from the registry that the result holds, not from the records. The function `evaluate()` passes on the registry of the metrics that can serve the chosen scoring mode, so a non-builtin metric skipped for that mode has no column at all, while a skipped built-in metric keeps its empty column. The following example builds an empty result from a registry with PSNR, Dice and a DreamSim variant and shows the two extra columns at the end.
+The 11 segmentation metrics of `SEGMENTATION_METRICS`, every DreamSim configuration other than the default `dreamsim` and every user-registered metric have `builtin=False` in their specification and therefore appear as extra columns. The names of the extra columns come from the registry that the result holds, not from the records. The function `run()` passes on the registry of the metrics that can serve the chosen scoring mode, so a non-builtin metric skipped for that mode has no column at all, while a skipped built-in metric keeps its empty column. The following example builds an empty result from a registry with PSNR, Dice and a DreamSim variant and shows the two extra columns at the end.
 
 ```python
-from main import DICE, dreamsim_spec
-from iqaevaluator.evaluation_result import EvaluationResult
+from iqaevaluator.metrics import DICE, dreamsim_spec
 
 mixed = MetricRegistry(PSNR, DICE, dreamsim_spec(dreamsim_type="dino_vitb16"))
 print(list(EvaluationResult.from_records([], mixed).to_frame().columns)[-4:])
@@ -72,12 +96,9 @@ print(list(EvaluationResult.from_records([], mixed).to_frame().columns)[-4:])
 
 ## The Model Identifier
 
-The function `evaluate()` never sets `source_model`, so the column stays empty in every table it produces and the rows of two models evaluated in separate runs are told apart by the run, not by the row. The argument `source_model` of `build_evaluator()` fills the column and prefixes every `image_id` with the name, which makes the rows of several models distinguishable in one table. The following example scores the first subject of both models with the lower-level path from [Core Concepts](Core-Concepts#data-flow), concatenates the records and groups the table by model.
+The column `source_model` stays empty unless a model name is passed, in which case the rows of two models evaluated in separate runs are told apart by the run, not by the row. The argument `source_model` of `build_evaluator()`, which `run()` forwards, fills the column and prefixes every `image_id` with the name, which makes the rows of several models distinguishable in one table. The following example scores the first subject of both models with the single-pair form from [Core Concepts](Core-Concepts#data-flow), concatenates the records and groups the table by model.
 
 ```python
-from iqaevaluator.image_loader import load_pair
-from iqaevaluator.evaluator_factory import build_evaluator
-
 records = []
 for name in ("model_a", "model_b"):
     inp, tgt = load_pair(Path(f"data/generated/{name}/subject01_t1.nii.gz"), Path("data/reference/subject01_t1.nii.gz"))
@@ -124,7 +145,7 @@ psnr           float64
 source_model   float64
 ```
 
-pandas reads empty fields back as `NaN`, so a column that was entirely empty, such as `source_model` here, becomes a numeric column of `NaN` and an integer column with gaps becomes a floating-point column. The reference script `src/main.py` writes its report to the default path `report/IXI661_report.csv` and prints `Report written:` followed by the path, as shown in [Quick Start](Quick-Start#command-line).
+pandas reads empty fields back as `NaN`, so a column that was entirely empty, such as `source_model` here, becomes a numeric column of `NaN` and an integer column with gaps becomes a floating-point column. Without an argument, `generate_report()` writes to the default path `report/report.csv`.
 
 ## Analysis with pandas
 
@@ -148,7 +169,7 @@ Such a mean is a summary of the slices, not a measurement of the volume. The row
 The second question ranks two models by the mean of one metric. The property `direction` of the registry states for every metric whether a higher or a lower value is better, so the sort order is derived from it instead of being hard-coded. The unpaired scan of `model_b` has no target, and its rows contribute no FR values.
 
 ```python
-model_b = evaluate(Path("data/generated/model_b"), Path("data/reference"), registry=registry)
+model_b = run(Path("data/generated/model_b"), Path("data/reference"), registry=registry)
 runs = {"model_a": model_a.to_frame(), "model_b": model_b.to_frame()}
 means = pd.DataFrame({name: frame[~frame.is_empty][["psnr", "ssim"]].mean() for name, frame in runs.items()}).T
 ascending = registry.direction["psnr"] == "lower_is_better"
@@ -156,11 +177,6 @@ print(means.sort_values("psnr", ascending=ascending).round(3).to_string())
 ```
 
 ```text
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject02_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject02_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[unpaired_scan.nii.gz] tensor size: (12, 1, 128, 128)
            psnr   ssim
 model_a  28.894  0.874
 model_b  27.836  0.496

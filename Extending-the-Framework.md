@@ -6,11 +6,11 @@ This page describes the three extension paths of the framework. A custom metric 
 |---|---|---|
 | Custom metric | `MetricRegistry.register_metric()` or a hand-built `MetricSpec` | One additional column in the result table, named after the metric |
 | Backend adapter | A class that satisfies `Metric` and translates the tensor batch for a third-party function | Registered like a custom metric |
-| Normalization strategy | An object with `name`, `range_of`, `apply` and `empty_slices` | Passed as `normalization=` to `evaluate()` or `ImageLoader` |
+| Normalization strategy | An object with `name`, `range_of`, `apply` and `empty_slices` | Passed as `normalizer` to `ImageLoader` or `load_pair()` |
 
 ## The Metric Protocol
 
-A metric is any object that can be called as `__call__(input, target=None)` and returns a sequence of floats with one score per sample. The protocol `Metric` in `iqaevaluator.metric_spec` is runtime-checkable and demands no base class, so a plain class with the right call signature satisfies it, as do the shipped adapters for pyiqa, DreamSim and MONAI. In slice mode the evaluator hands the metric a batch of up to 32 slices with the shape `(N, C, H, W)` as `float32` in [0, 1], where `C` is 1 for `channels="gray"` and 3 for `channels="rgb"` ([Loading Images](Loading-Images#tensor-contract)). The argument `target` carries the batch of target slices for a Full-Reference (FR) metric and is `None` for a No-Reference (NR) metric. In volume mode the metric receives one sample with the shape `(1, C, D, H, W)` and returns a sequence of length one. The metric never sees absolute intensities, because the normalization strategy of the run has already mapped the images onto [0, 1] ([Normalization](Normalization)).
+A metric is any object that can be called as `__call__(input, target=None)` and returns a sequence of floats with one score per sample. The protocol `Metric` in `iqaevaluator.metric_spec` is runtime-checkable and demands no base class, so a plain class with the right call signature satisfies it, as do the shipped adapters for pyiqa, DreamSim and MONAI. In slice mode the evaluator hands the metric a batch of up to 32 slices with the shape `(N, C, H, W)` as `float32` in [0, 1], where `C` is 1 for `channels="gray"` and 3 for `channels="rgb"` ([Loading Images](Loading-Images#tensor-contract)). A color image reaches a `gray` metric as its luma and an `rgb` metric with its color channels ([Metric Catalog](Metric-Catalog#channels)). The argument `target` carries the batch of target slices for a Full-Reference (FR) metric and is `None` for a No-Reference (NR) metric. In volume mode the metric receives one sample with the shape `(1, C, D, H, W)` and returns a sequence of length one. The metric never sees absolute intensities, because the normalization strategy of the run has already mapped the images onto [0, 1] ([Normalization](Normalization)).
 
 <!-- example: norun -->
 ```python
@@ -34,13 +34,42 @@ registry.register_metric(
 )
 ```
 
-The arguments after `metric` are keyword-only. The default of `channels` is `rgb`, so a metric that expects a single channel passes `channels="gray"` explicitly, otherwise it receives the gray channel repeated three times. Without `volume_factory` the metric serves slice mode only, and `volume_reason` is the text shown when a run in volume mode skips it, by default `has no volumetric implementation`. The following example defines the NR metric `MeanIntensity`, which returns the mean of every normalized slice, registers it and evaluates the volumes in `data/reference` with it. The check with `isinstance()` succeeds without inheritance.
+The arguments after `metric` are keyword-only. The default of `channels` is `rgb`, so a metric that expects a single channel passes `channels="gray"` explicitly. Otherwise it receives three channels, the color channels of a color image or the single channel of a grayscale image repeated three times. Without `volume_factory` the metric serves slice mode only, and `volume_reason` is the text shown when a run in volume mode skips it, by default `has no volumetric implementation`. The following example defines the NR metric `MeanIntensity`, which returns the mean of every normalized slice, registers it and evaluates the volumes in `data/reference` with it through the function `run()` of [Quick Start](Quick-Start#evaluating-a-directory), which this page defines in its first example. The check with `isinstance()` succeeds without inheritance.
 
 ```python
 from pathlib import Path
 from typing import Optional, Sequence
+
 import torch
-from main import evaluate, MetricRegistry, Metric, PSNR
+
+from iqaevaluator.evaluation_result import EvaluationResult
+from iqaevaluator.evaluator_factory import build_evaluator
+from iqaevaluator.image_loader import ImageLoader, find_matching_target, list_images, load_pair
+from iqaevaluator.metrics import PSNR, Metric, MetricRegistry
+from iqaevaluator.normalization import MinMax
+
+
+def run(inputs, targets=None, *, registry, mode="slice", normalization=MinMax(), source_model=None):
+    """Evaluate every image under the directory `inputs` against its match under `targets`."""
+    applicable, skipped = registry.select(mode)
+    for item in skipped:
+        print(f"skipped {item.name}: this metric {item.reason}")
+    run_registry = MetricRegistry(*applicable)
+    available = list_images(targets) if targets is not None else []
+    records = []
+    for path in list_images(inputs):
+        match = find_matching_target(path, available)
+        try:
+            if match is not None:
+                image, target = load_pair(path, match, normalization)
+            else:
+                image, target = ImageLoader(path, normalization), None
+            evaluator = build_evaluator(image, target, run_registry, mode, source_model)
+            records += evaluator.run_evaluation()
+        except ValueError as exc:
+            print(f"[{path.name}] not evaluated: {exc}")
+    return EvaluationResult.from_records(records, run_registry)
+
 
 class MeanIntensity:
     def __call__(self, input: torch.Tensor, target: Optional[torch.Tensor] = None) -> Sequence[float]:
@@ -51,7 +80,7 @@ registry = MetricRegistry()
 registry.register_metric("mean_intensity", MeanIntensity(), direction="higher_is_better", reference=False, channels="gray")
 spec = registry.specs[0]
 print(spec.builtin, spec.channels, spec.volume_mode)
-result = evaluate(Path("data/reference"), registry=registry)
+result = run(Path("data/reference"), registry=registry)
 df = result.to_frame()
 print(list(df.columns)[-3:])
 print(df[["image_id", "is_empty", "mean_intensity"]].head(3).round(3).to_string())
@@ -60,8 +89,6 @@ print(df[["image_id", "is_empty", "mean_intensity"]].head(3).round(3).to_string(
 ```text
 True
 False gray ModeUnsupported(reason='has no volumetric implementation')
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject02_t1.nii.gz] tensor size: (12, 1, 128, 128)
 ['piqe', 'ilniqe', 'mean_intensity']
             image_id  is_empty  mean_intensity
 0  subject01_t1_s000      True             NaN
@@ -73,7 +100,7 @@ The column `mean_intensity` follows the last built-in column `ilniqe`. Empty sli
 
 ## Volume Support
 
-A metric that can score a whole volume passes `volume_factory`, a callable that receives the voxel spacing of the image as a tuple `(depth, height, width)` in millimeters, or `None` when the file has no spacing, and returns a metric for the shape `(1, C, D, H, W)`. Surface-distance metrics use the spacing, other metrics ignore it. The following example defines the FR metric Mean Absolute Error (MAE) once for batches of slices and once for a volume, registers both under one name and evaluates a pair in both modes.
+A metric that can score a whole volume passes `volume_factory`, a callable that receives the voxel spacing of the image as a tuple `(depth, height, width)` in millimeters, or `None` when the file has no spacing, and returns a metric for the shape `(1, C, D, H, W)`. Surface-distance metrics use the spacing, other metrics ignore it. The following example defines the FR metric Mean Absolute Error (MAE) once for batches of slices and once for a volume, registers both under one name and evaluates the volumes of `model_a` in both modes, printing the rows of the first volume.
 
 ```python
 class MeanAbsoluteError:
@@ -87,22 +114,17 @@ class VolumeMAE:
 registry = MetricRegistry(PSNR)
 registry.register_metric("mae", MeanAbsoluteError(), direction="lower_is_better", reference=True, channels="gray",
                          volume_factory=lambda spacing: VolumeMAE())
-pair = (Path("data/generated/model_a/subject01_t1.nii.gz"), Path("data/reference/subject01_t1.nii.gz"))
-per_slice = evaluate(*pair, registry=registry)
+per_slice = run(Path("data/generated/model_a"), Path("data/reference"), registry=registry)
 print(per_slice.to_frame()[["image_id", "scoring", "psnr", "mae"]].head(3).round(4).to_string())
-whole = evaluate(*pair, registry=registry, mode="volume")
-print(whole.to_frame()[["image_id", "scoring", "psnr", "mae"]].round(4).to_string())
+whole = run(Path("data/generated/model_a"), Path("data/reference"), registry=registry, mode="volume")
+print(whole.to_frame()[["image_id", "scoring", "psnr", "mae"]].head(1).round(4).to_string())
 ```
 
 ```text
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
             image_id scoring     psnr     mae
 0  subject01_t1_s000   slice      NaN     NaN
 1  subject01_t1_s001   slice  31.2989  0.0069
 2  subject01_t1_s002   slice  29.2802  0.0119
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
        image_id scoring     psnr     mae
 0  subject01_t1  volume  29.5443  0.0115
 ```
@@ -114,8 +136,7 @@ The volume value 0.0115 is the mean over all voxels of the stack including the t
 A metric specification can also be constructed directly. This is the path for a metric whose instance is expensive to build, because the factory in `ModeSupport` runs only when the metric is first needed and the registry caches the instance for the same name, scoring mode and spacing. The method `register_metric()` in contrast takes an already built instance. The following example builds a specification for a slice-only metric with a factory that prints when it runs, evaluates two volumes with 20 scored slices and shows that the factory ran once.
 
 ```python
-from main import MetricSpec
-from iqaevaluator.metrics import ModeSupport, ModeUnsupported
+from iqaevaluator.metrics import MetricSpec, ModeSupport, ModeUnsupported
 
 class Contrast:
     def __call__(self, input, target=None):
@@ -131,7 +152,7 @@ CONTRAST = MetricSpec("contrast", "not_ranked", False, "gray",
                       builtin=False, description="standard deviation of the normalized slice")
 registry = MetricRegistry(PSNR, CONTRAST)
 print("registry built")
-result = evaluate(Path("data/generated/model_a"), Path("data/reference"), registry=registry)
+result = run(Path("data/generated/model_a"), Path("data/reference"), registry=registry)
 df = result.to_frame()
 print(df[["image_id", "psnr", "contrast"]].iloc[[1, 13]].round(3).to_string())
 print(df["contrast"].notna().sum())
@@ -139,34 +160,22 @@ print(df["contrast"].notna().sum())
 
 ```text
 registry built
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
 building Contrast
-[subject02_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject02_t1.nii.gz] tensor size: (12, 1, 128, 128)
              image_id    psnr  contrast
 1   subject01_t1_s001  31.299     0.182
 13  subject02_t1_s001  31.167     0.185
 20
 ```
 
-The positional fields are `name`, `direction`, `reference` and `channels`, followed by `slice_mode` and `volume_mode`, each either `ModeSupport(factory)` or `ModeUnsupported(reason)`. The factory for `slice_mode` takes no argument, the factory for `volume_mode` takes the spacing. The field `builtin` must be `False` for a metric without a dedicated record field, and `description` and `domain` are documentation. The specification is a frozen dataclass, so a changed configuration is a new instance. In volume mode the reason text is shown verbatim, and because `evaluate()` passes on only the applicable metrics, the frame of that run has no `contrast` column.
+The positional fields are `name`, `direction`, `reference` and `channels`, followed by `slice_mode` and `volume_mode`, each either `ModeSupport(factory)` or `ModeUnsupported(reason)`. The factory for `slice_mode` takes no argument, the factory for `volume_mode` takes the spacing. The field `builtin` must be `False` for a metric without a dedicated record field, and `description` and `domain` are documentation. The specification is a frozen dataclass, so a changed configuration is a new instance. In volume mode the reason text is shown verbatim, and because `run()` passes on only the applicable metrics, the frame of that run has no `contrast` column.
 
 ```python
-whole = evaluate(*pair, registry=registry, mode="volume")
+whole = run(Path("data/generated/model_a"), Path("data/reference"), registry=registry, mode="volume")
 print("contrast" in whole.to_frame().columns)
 ```
 
 ```text
-Some metrics cannot be scored in volume mode and will be skipped.
-
-  contrast
-  This metric needs 2D input.
-
-To score them, run again with mode="slice".
-
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
+skipped contrast: this metric needs 2D input
 False
 ```
 
@@ -187,12 +196,11 @@ class SkimageBlur:
 
 registry = MetricRegistry()
 registry.register_metric("blur", SkimageBlur(), direction="lower_is_better", reference=False, channels="gray")
-result = evaluate(Path("data/generated/model_a/subject01_t1.nii.gz"), registry=registry)
+result = run(Path("data/generated/model_a"), registry=registry)
 print(result.to_frame()[["image_id", "is_empty", "blur"]].head(3).round(3).to_string())
 ```
 
 ```text
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
             image_id  is_empty   blur
 0  subject01_t1_s000      True    NaN
 1  subject01_t1_s001     False  0.588
@@ -215,22 +223,19 @@ class MinimumBatch:
 registry = MetricRegistry()
 registry.register_metric("mean_intensity", MeanIntensity(), direction="higher_is_better", reference=False, channels="gray")
 registry.register_metric("minimum_batch", MinimumBatch(), direction="not_ranked", reference=False, channels="gray")
-result = evaluate(Path("data/generated/model_b"), registry=registry)
+result = run(Path("data/generated/model_b"), registry=registry)
 df = result.to_frame()
 volume = df.image_id.str.replace(r"_s\d+$", "", regex=True)
 print(df[~df.is_empty].groupby(volume)[["mean_intensity", "minimum_batch"]].count().to_string())
 ```
 
 ```text
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject02_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[unpaired_scan.nii.gz] tensor size: (12, 1, 128, 128)
 [data/generated/model_b/unpaired_scan.nii.gz] metric 'minimum_batch' batch failed: needs at least 12 slices per batch, got 10
                mean_intensity  minimum_batch
-image_id                                   
-subject01_t1               12            12
-subject02_t1               12            12
-unpaired_scan              10             0
+image_id
+subject01_t1               12             12
+subject02_t1               12             12
+unpaired_scan              10              0
 ```
 
 The failed batch covers all ten scored slices of the unpaired scan, so `minimum_batch` has no value there, while `mean_intensity` is complete for every volume. In volume mode the message reads `metric '<name>' failed` and the single value of the volume stays empty. An empty value in the table does not distinguish a failure from a metric that was not registered, so the printed output of the run is the place to look ([Troubleshooting](Troubleshooting)).

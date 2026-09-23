@@ -10,20 +10,20 @@ Whether a target is present is decided per input file, not per run. With a targe
 
 ## Components
 
-The framework consists of a small number of components, each with one responsibility, and none of them depends on the internal details of another. The following table lists the components with their responsibility and the module that defines them. All modules lie in the package `iqaevaluator` under `src/iqaevaluator`, except the reference script `src/main.py`.
+The framework consists of a small number of components, each with one responsibility, and none of them depends on the internal details of another. The following table lists the components with their responsibility and the module that defines them. All modules lie in the package `iqaevaluator` under `src/iqaevaluator`.
 
 | Component | Responsibility | Module |
 |---|---|---|
-| `ImageLoader`, `LoadedImage` | Decode a file into a `(D, H, W)` array with voxel spacing, and provide the normalized tensor `(D, 1, H, W)` and the empty-slice flags on first access | `image_loader.py` |
+| `ImageLoader`, `LoadedImage` | Decode a file into a `(D, H, W)` array, or `(D, H, W, 3)` for a color image, with voxel spacing, and provide the normalized tensor `(D, C, H, W)` and the empty-slice flags on first access | `image_loader.py` |
+| `list_images`, `find_matching_target`, `load_pair` | Find the supported files of a directory, pair an input file with a target file by name and load a pair on the intensity scale of the target | `image_loader.py` |
 | `Normalizer` | Normalization strategy that decides which intensity range is mapped onto [0, 1] and which slices count as empty | `normalization.py` |
-| `MetricSpec`, `Metric` | Static description of one metric (name, direction, reference requirement, channels, supported scoring modes) and the protocol every metric implementation satisfies | `metric_spec.py` |
+| `MetricSpec`, `Metric` | Static description of one metric (name, direction, reference requirement, number of channels it receives, supported scoring modes) and the protocol every metric implementation satisfies | `metric_spec.py` |
 | `MetricRegistry` | Holds the metric specifications of one run and builds metric instances on demand | `metrics.py` |
 | `IQAEvaluator`, `VolumeEvaluator`, `build_evaluator` | Compute the registered metrics for one input and its optional target, per slice or per volume, and choose the evaluator for a scoring mode | `iqa_evaluator.py`, `volume_evaluator.py`, `evaluator_factory.py` |
 | `ImageEvaluatorRecord` | One flat result row per slice or per volume | `records.py` |
 | `EvaluationResult` | Collects the records of a run into a pandas DataFrame, aggregates slice results per volume and writes a report of comma-separated values (CSV) on request | `evaluation_result.py` |
-| `evaluate()` | Pairs input and target files, loads and normalizes them, selects the metrics for the scoring mode and runs the evaluators | `src/main.py` (reference script) |
 
-The metric specification (`MetricSpec`) describes a metric without computing it. For each scoring mode it holds either a factory that builds the metric instance or a stated reason why the mode is not supported. The record (`ImageEvaluatorRecord`) has fixed fields for the image identifier, the optional model identifier, the columns `mode` and `scoring`, the slice index, the empty flag, the normalization columns and one field for each of the 18 metrics in `BUILTIN_METRICS` and DreamSim. The segmentation metrics and every user-registered metric are stored in an open field `extra` and appear as additional columns after the fixed ones. [Results and Reports](Results-and-Reports) describes all columns.
+The metric specification (`MetricSpec`) describes a metric without computing it. For each scoring mode it holds either a factory that builds the metric instance or a stated reason why the mode is not supported. The record (`ImageEvaluatorRecord`) has fixed fields for the image identifier, the optional model identifier, the columns `mode` and `scoring`, the slice index, the empty flag, the normalization columns, the number of channels of the input and one field for each of the 18 metrics in `BUILTIN_METRICS` and DreamSim. The segmentation metrics and every user-registered metric are stored in an open field `extra` and appear as additional columns after the fixed ones. [Results and Reports](Results-and-Reports) describes all columns.
 
 The evaluators write no files and only return records. [Normalization](Normalization) describes the strategies, [Scoring Modes](Scoring-Modes) the difference between slice mode and volume mode, and [Extending the Framework](Extending-the-Framework) how further metrics, backends and strategies are added.
 
@@ -59,13 +59,13 @@ print([(item.name, item.reason) for item in skipped])
 [('lpips', 'compares images with a neural network trained on flat 2D pictures, so it has no way to see a stack of slices as one 3D body')]
 ```
 
-An empty registry is a valid selection for the evaluators, which then return records without metric values. The function `evaluate()` is stricter and raises a `ValueError` when no registered metric can serve the chosen scoring mode, because such a run would compute nothing. [Selecting Metrics](Selecting-Metrics) shows how a registry is filled for a specific evaluation.
+An empty registry is a valid selection for the evaluators, which then return records without metric values. A study that must not run without metrics checks the list of applicable specifications before it loads the first file. [Selecting Metrics](Selecting-Metrics) shows how a registry is filled for a specific evaluation.
 
 ## Data Flow
 
-A run of `evaluate()` passes through a fixed sequence of steps from a pair of paths to the result table. Before any file is read, the registry determines with `select(mode)` which metrics can serve the chosen scoring mode. The function `evaluate()` reports the excluded metrics once, grouped by reason, and stops with an error when no metric remains, because a metric over a whole volume can run for minutes and a late abort would be expensive. First, every input file is paired with the target file whose name shares the longest prefix with it, as described in [Loading Images](Loading-Images#pairing-inputs-with-targets). An input without a matching target continues as an NR evaluation. Second, the files are loaded and normalized. With a target, the target is scaled first and the input is put on the intensity range of the target, so that a uniform deviation in brightness or contrast remains visible in the scores. Without a target, the input is scaled on its own range. Third, `build_evaluator` chooses `IQAEvaluator` for slice mode and `VolumeEvaluator` for volume mode. Fourth, the evaluator computes the applicable metrics and returns one record per slice or one record per volume. In slice mode, slices that are empty in the input and, if a target is present, also in the target are marked with `is_empty` and not scored, and the remaining slices are passed to each metric in batches of up to 32 slices. Finally, the records of all files are collected in an `EvaluationResult`, which returns them as a DataFrame and writes a CSV report only when `generate_report()` is called.
+An evaluation passes through a fixed sequence of steps from a pair of paths to the result table. Before any file is read, the caller determines with `select(mode)` which metrics can serve the chosen scoring mode and builds the registry of the run from the applicable specifications. This order reports excluded metrics before any work is done, because a metric over a whole volume can run for minutes and a late surprise would be expensive. First, every input file is paired with the target file whose name shares the longest prefix with it, as described in [Loading Images](Loading-Images#pairing-inputs-with-targets). An input without a matching target continues as an NR evaluation. Second, the files are loaded and normalized. With a target, `load_pair()` scales the target first and puts the input on the intensity range of the target, so that a uniform deviation in brightness or contrast remains visible in the scores. Without a target, the input is scaled on its own range. Third, `build_evaluator` chooses `IQAEvaluator` for slice mode and `VolumeEvaluator` for volume mode, and the evaluator checks that input and target have the same shape. Fourth, the evaluator computes the applicable metrics and returns one record per slice or one record per volume. In slice mode, slices that are empty in the input and, if a target is present, also in the target are marked with `is_empty` and not scored, and the remaining slices are passed to each metric in batches of up to 32 slices. Finally, the records of all files are collected with `EvaluationResult.from_records()`, which returns them as a DataFrame and writes a CSV report only when `generate_report()` is called. The function `run()` of [Quick Start](Quick-Start#evaluating-a-directory) performs these steps for a directory.
 
-The same steps are available without `evaluate()`. The following example loads one pair with `load_pair()`, which applies the coupling to the target range, builds the evaluator for slice mode and wraps the records in an `EvaluationResult`. The argument `source_model` prefixes every image identifier with the name of the model that produced the input.
+The following example performs the steps for one pair. The argument `source_model` prefixes every image identifier with the name of the model that produced the input.
 
 ```python
 from pathlib import Path
@@ -88,24 +88,23 @@ print(result.to_frame()[["image_id", "source_model", "slice_index", "is_empty", 
 2  model_a/subject01_t1_s002      model_a            2     False  29.280  0.891
 ```
 
-The lower-level path skips the pairing by file name, the selection by scoring mode and the error handling per file that `evaluate()` provides. The records of several evaluators can be concatenated into one list before `EvaluationResult.from_records()` is called.
+The records of several evaluators can be concatenated into one list before `EvaluationResult.from_records()` is called, and each record keeps its own image identifier.
 
 ## Fault Tolerance
 
-A failure affects only the part of the run in which it occurs. When a metric raises an exception on a batch of slices, the evaluator prints `[<path>] metric '<name>' batch failed` followed by the error message, leaves the values of that metric empty for the slices of the batch and continues with the next batch and the next metric. In volume mode the message reads `[<path>] metric '<name>' failed`, and the value of that metric stays empty for the volume. When a whole file cannot be evaluated, for example because it cannot be decoded or because input and target differ in shape, `evaluate()` prints `[<path>] evaluation failed` followed by the error message and continues with the next file. The following example evaluates a pair whose input has 10 slices while its target has 12.
+A failure affects only the part of the run in which it occurs. When a metric raises an exception on a batch of slices, the evaluator prints `[<path>] metric '<name>' batch failed` followed by the error message, leaves the values of that metric empty for the slices of the batch and continues with the next batch and the next metric. In volume mode the message reads `[<path>] metric '<name>' failed`, and the value of that metric stays empty for the volume. When a whole file cannot be evaluated, for example because input and target differ in shape, the package raises a `ValueError` whose message names the cause, and the function `run()` of [Quick Start](Quick-Start#evaluating-a-directory) prints it with the prefix `[<name>] not evaluated` and continues with the next file. The following example builds the evaluator for a pair whose input has 10 slices while its target has 12.
 
 ```python
-from main import evaluate
-
-broken = evaluate(Path("data/broken/shape/generated"), Path("data/broken/shape/reference"), registry=registry)
-print(len(broken.to_frame()))
+broken_input, broken_target = load_pair(Path("data/broken/shape/generated/subject01_t1.nii.gz"),
+                                        Path("data/broken/shape/reference/subject01_t1.nii.gz"))
+try:
+    build_evaluator(broken_input, broken_target, registry, mode="slice")
+except ValueError as exc:
+    print(exc)
 ```
 
 ```text
-[subject01_t1.nii.gz] tensor size: (12, 1, 128, 128)
-[subject01_t1.nii.gz] tensor size: (10, 1, 128, 128)
-[data/broken/shape/generated/subject01_t1.nii.gz] evaluation failed: shape mismatch: input (10, 1, 128, 128) vs target (12, 1, 128, 128)
-0
+shape mismatch: input (10, 1, 128, 128) vs target (12, 1, 128, 128) — differing: depth (10 vs 12).
 ```
 
-The failed file contributes no rows, and the run returns normally. An empty value in the result table therefore means either that the metric was not registered for the run or that it failed at this position, and only the printed output of the run distinguishes the two cases. [Troubleshooting](Troubleshooting) lists the messages with their causes and remedies.
+The rejected file contributes no rows, and a run over a directory continues with the next file. An empty value in the result table therefore means either that the metric was not registered for the run or that it failed at this position, and only the printed output of the run distinguishes the two cases. [Troubleshooting](Troubleshooting) lists the messages with their causes and remedies.
